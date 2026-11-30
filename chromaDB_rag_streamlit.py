@@ -4,6 +4,7 @@ print("Loading Libraries.... take some time...")
 import os
 import torch
 import chromadb
+import streamlit as st
 from transformers import AutoTokenizer, AutoModel
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -13,11 +14,11 @@ from openai import OpenAI
 # =========================
 load_dotenv()
 
-EMBED_MODEL_NAME = "jhgan/ko-sroberta-multitask" # 임베딩 모델
-PERSIST_DIR      = "C:/Users/ceyto/Downloads/RAG/mychroma"  # chromadb PersistentClient 경로
-COLLECTION_NAME  = "HYWU-RuleDocuments"     # 기존 컬렉션 이름
-TOP_K            = 3 # 검색 시 가져올 유사 문서 개수
-LLM_MODEL        = "gpt-5.5"
+EMBED_MODEL_NAME = "jhgan/ko-sroberta-multitask"  # 임베딩 모델
+PERSIST_DIR      = "./mychroma"                   # Streamlit 배포용 상대경로
+COLLECTION_NAME  = "HYWU-RuleDocuments"           # 기존 컬렉션 이름
+TOP_K            = 3                              # 검색 시 가져올 유사 문서 개수
+LLM_MODEL        = "gemini-3.5-flash-lite"        # Gemini 무료 티어 지원 모델
 
 SYSTEM_PROMPT = (
     "한양여자대학교의 학칙 규정에 대한 내용입니다. "
@@ -28,11 +29,18 @@ SYSTEM_PROMPT = (
 # =========================
 # 1) HuggingFace 임베딩 모델 로드
 #    (기존 인덱스 생성 시 사용한 모델과 반드시 동일해야 함)
+#    [수정] Streamlit에서 질문할 때마다 모델이 재로딩되지 않도록 캐싱 처리
 # =========================
-print("VectorDB embedding model Loading...")
-tokenizer = AutoTokenizer.from_pretrained(EMBED_MODEL_NAME)
-embed_model = AutoModel.from_pretrained(EMBED_MODEL_NAME)
-embed_model.eval()
+@st.cache_resource
+def load_embed_model():
+    print("VectorDB embedding model Loading...")
+    tok = AutoTokenizer.from_pretrained(EMBED_MODEL_NAME)
+    model = AutoModel.from_pretrained(EMBED_MODEL_NAME)
+    model.eval()
+    return tok, model
+
+
+tokenizer, embed_model = load_embed_model()
 
 
 def embed_text(text: str) -> list[float]:
@@ -52,11 +60,18 @@ def embed_text(text: str) -> list[float]:
 
 # =========================
 # 2) 기존 ChromaDB 컬렉션 로드 (langchain 없이 chromadb 직접 사용)
+#    [수정] DB 연결도 1회만 실행되도록 캐싱 처리
 # =========================
-print("ChromaDB Loading...")
-chroma_client = chromadb.PersistentClient(path=PERSIST_DIR)
-collection = chroma_client.get_collection(name=COLLECTION_NAME)
-print(f"  collection '{COLLECTION_NAME}' : {collection.count()} documents")
+@st.cache_resource
+def load_collection():
+    print("ChromaDB Loading...")
+    chroma_client = chromadb.PersistentClient(path=PERSIST_DIR)
+    col = chroma_client.get_collection(name=COLLECTION_NAME)
+    print(f"  collection '{COLLECTION_NAME}' : {col.count()} documents")
+    return col
+
+
+collection = load_collection()
 
 
 # =========================
@@ -82,9 +97,23 @@ def retrieve(question: str, k: int = TOP_K) -> list[dict]:
 
 # =========================
 # 4) OpenAI 클라이언트
+#    [수정] st.secrets(secrets.toml) 또는 .env에서 Gemini API 키·주소 로드
 # =========================
-# client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
-client = OpenAI(base_url="https://factchat-cloud.mindlogic.ai/v1/gateway")
+def get_secret(key: str, default: str = "") -> str:
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        pass
+    return os.environ.get(key, default)
+
+
+api_key = get_secret("OPENAI_API_KEY")
+base_url = get_secret(
+    "OPENAI_BASE_URL",
+    "https://generativelanguage.googleapis.com/v1beta/openai/",
+)
+client = OpenAI(api_key=api_key, base_url=base_url)
 
 
 # =========================
@@ -124,11 +153,27 @@ def rag_chain(question: str) -> str:
 
 
 # =========================
-# 6) 실행
+# 6) 실행 (Streamlit 화면 UI 추가)
 # =========================
-if __name__ == "__main__":
-    while True:
-        q = input("질문을 입력하세요 : ")
-        if q == "quit":
-            break
-        print(rag_chain(q))
+st.title("한양여자대학교 학칙 규정 챗봇")
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+# 이전 대화 내용 화면에 표시
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+
+# 사용자 질문 입력창
+if q := st.chat_input("질문을 입력하세요"):
+    st.session_state.messages.append({"role": "user", "content": q})
+    with st.chat_message("user"):
+        st.markdown(q)
+
+    with st.chat_message("assistant"):
+        with st.spinner("답변을 생성하는 중입니다..."):
+            answer = rag_chain(q)
+            st.markdown(answer)
+
+    st.session_state.messages.append({"role": "assistant", "content": answer})
